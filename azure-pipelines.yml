@@ -87,6 +87,8 @@ stages:
         scriptLocation: inlineScript
         workingDirectory: $(Build.SourcesDirectory)
         inlineScript: |
+          # Stop on PowerShell errors, but let Invoke-Checked handle native-command
+          # exit codes explicitly so failures include the command and exit code.
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
 
@@ -100,6 +102,7 @@ stages:
 
           $context = "k8sprovider-integrationtest-aks"
           $endpoint = "https://appconfig-k8sprovider-integrationtest.azconfig.io"
+          # Keep kubeconfig and Docker credentials separate from the agent's existing configuration.
           $tempRoot = Join-Path $env:AGENT_TEMPDIRECTORY "acp-e2e-$([guid]::NewGuid().ToString('N'))"
           New-Item -ItemType Directory -Path $tempRoot | Out-Null
           $oldKubeconfig = $env:KUBECONFIG
@@ -109,40 +112,52 @@ stages:
           New-Item -ItemType Directory -Path $env:DOCKER_CONFIG | Out-Null
 
           try {
+              # Record the tested commit and the identity already signed in by AzureCLI@2.
               Write-Host "Source revision: $(Build.SourceVersion)"
               Invoke-Checked az @(
                   "account", "show", "--query",
                   "{subscription:id,tenant:tenantId,identity:user.name}", "--output", "json"
               )
+              # Require the task-scoped Azure CLI session used by kubelogin and the Go test runner.
               if ([string]::IsNullOrWhiteSpace($env:AZURE_CONFIG_DIR)) {
                   throw "AzureCLI@2 did not provide an isolated Azure CLI configuration directory."
               }
+
+              # Fetch non-admin connection settings into the temporary kubeconfig.
               Invoke-Checked az @(
                   "aks", "get-credentials", "--resource-group", "k8sprovider-integrationtest",
                   "--name", $context, "--file", $env:KUBECONFIG, "--format", "exec"
               )
+              # Authenticate Kubernetes requests through the service connection's Azure CLI login.
               Invoke-Checked kubelogin @(
                   "convert-kubeconfig", "--login", "azurecli",
                   "--kubeconfig", $env:KUBECONFIG, "--azure-config-dir", $env:AZURE_CONFIG_DIR
               )
+
+              # Wait for nodes to be ready before deploying the candidate.
               Invoke-Checked kubectl @(
                   "--context", $context, "--request-timeout=30s",
                   "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=120s"
               )
+              # Check cluster-scoped create permissions; this does not create resources or grant access.
               foreach ($resource in @("customresourcedefinitions.apiextensions.k8s.io", "clusterroles.rbac.authorization.k8s.io", "namespaces")) {
                   Invoke-Checked kubectl @(
                       "--context", $context, "--request-timeout=30s",
                       "auth", "can-i", "create", $resource, "--quiet"
                   )
               }
+              # Reuse the provider's preconfigured workload-identity service account without modifying it.
               Invoke-Checked kubectl @(
                   "--context", $context, "--request-timeout=30s",
                   "get", "serviceaccount", "k8s-provider-sa", "--namespace", "e2e", "--output", "name"
               )
+              # Check store connectivity and runner read access without writing data or logging values.
               Invoke-Checked az @(
                   "appconfig", "kv", "list", "--endpoint", $endpoint, "--auth-mode", "login",
                   "--key=e2e/ado-preflight-$(Build.BuildId)/*", "--fields", "key", "--output", "json"
               )
+
+              # Build, push, and deploy the candidate; run live assertions and clean up test-owned resources.
               & ./scripts/test-e2e.ps1 `
                   -KubeContext $context `
                   -AppConfigEndpoint $endpoint `
@@ -152,6 +167,8 @@ stages:
                   -ServiceAccount "k8s-provider-sa"
           }
           finally {
+              # Restore the agent environment and remove local credentials even if the workflow fails.
+              # Kubernetes and Azure test-data cleanup is handled by the test runner.
               $env:KUBECONFIG = $oldKubeconfig
               $env:DOCKER_CONFIG = $oldDockerConfig
               Remove-Item -LiteralPath $tempRoot -Recurse -Force

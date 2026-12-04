@@ -1,192 +1,97 @@
-trigger:
-- main
-- preview
-- release/*
-
-pr:
-- main
-- preview
-- release/*
+# Live E2E tests: deploy the provider built from this commit to the shared test AKS cluster and run test/e2e.
+# Build and unit tests run in GitHub Actions (.github/workflows/ci.yaml), so this pipeline is run manually.
+trigger: none
+pr: none
 
 pool:
   vmImage: ubuntu-24.04
 
-stages:
-- stage: Build
-  displayName: Build and offline tests
-  jobs:
-  - job: GoTests
-    timeoutInMinutes: 20
-    steps:
-    - checkout: self
-    - bash: |
+# Runs share one cluster; this serializes them when the service connection has an Exclusive Lock check.
+lockBehavior: sequential
+
+variables:
+  ACR_NAME: appconfige2etest
+  IMAGE_NAME: kubernetes-provider-e2e
+  RELEASE: acp-e2e
+  E2E_APPCONFIG_ENDPOINT: https://appconfig-k8sprovider-integrationtest.azconfig.io
+  E2E_NAMESPACE: e2e
+  E2E_SERVICE_ACCOUNT: k8s-provider-sa
+
+jobs:
+- job: LiveE2E
+  timeoutInMinutes: 45
+  cancelTimeoutInMinutes: 5
+  steps:
+  - bash: |
+      set -euo pipefail
+      version="$(awk '$1 == "go" { print $2 }' go.mod)"
+      test -n "$version"
+      echo "##vso[task.setvariable variable=GoVersion]$version"
+    displayName: Read Go version
+  - task: GoTool@0
+    inputs:
+      version: $(GoVersion)
+    displayName: Install Go
+  - task: HelmInstaller@1
+    inputs:
+      helmVersionToInstall: 3.22.1
+    displayName: Install Helm 3
+  - bash: |
+      set -euo pipefail
+      tools="$(Agent.TempDirectory)/e2e-tools"
+      mkdir -p "$tools"
+      az aks install-cli \
+        --client-version v1.36.5 \
+        --kubelogin-version v0.2.22 \
+        --install-location "$tools/kubectl" \
+        --kubelogin-install-location "$tools/kubelogin"
+      echo "##vso[task.prependpath]$tools"
+    displayName: Install kubectl and kubelogin
+  - task: AzureCLI@2
+    displayName: Build, deploy, and run live tests
+    inputs:
+      azureSubscription: K8s Provider GitHub PR Integration Test
+      visibleAzLogin: false
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: $(Build.SourcesDirectory)
+      inlineScript: |
         set -euo pipefail
-        version="$(awk '$1 == "go" { print $2 }' go.mod)"
-        test -n "$version"
-        echo "##vso[task.setvariable variable=GoVersion]$version"
-      displayName: Read Go version
-    - task: GoTool@0
-      inputs:
-        version: $(GoVersion)
-      displayName: Install Go
-    - bash: |
-        set -euo pipefail
-        go build -o out/manager ./cmd/main.go
-        GOBIN="$(Agent.TempDirectory)/envtest" go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.22
-        assets="$("$(Agent.TempDirectory)/envtest/setup-envtest" use 1.30.0 -p path)"
-        export KUBEBUILDER_ASSETS="$assets"
-        CGO_ENABLED=0 go test ./... -count=1 -coverprofile cover.out
-        go test -tags=e2e ./test/e2e -run '^TestLiveConfiguration$' -count=1
-        go vet -tags=e2e ./test/e2e
-      displayName: Build and run offline tests
+        az aks get-credentials --resource-group k8sprovider-integrationtest \
+          --name k8sprovider-integrationtest-aks --format exec
+        kubelogin convert-kubeconfig --login azurecli
 
-- stage: LiveE2E
-  displayName: Live AKS functional tests
-  dependsOn: Build
-  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'))
-  lockBehavior: sequential
-  jobs:
-  - job: LiveTests
-    timeoutInMinutes: 45
-    cancelTimeoutInMinutes: 5
-    steps:
-    - checkout: self
-    - bash: |
-        set -euo pipefail
-        mkdir -p artifacts/e2e
-        version="$(awk '$1 == "go" { print $2 }' go.mod)"
-        test -n "$version"
-        echo "##vso[task.setvariable variable=GoVersion]$version"
-      displayName: Prepare test output and Go version
-    - task: GoTool@0
-      inputs:
-        version: $(GoVersion)
-      displayName: Install Go
-    - task: HelmInstaller@1
-      inputs:
-        helmVersionToInstall: 3.22.1
-      displayName: Install Helm 3
-    - bash: |
-        set -euo pipefail
-        tools="$(Agent.TempDirectory)/e2e-tools"
-        mkdir -p "$tools"
-        az aks install-cli \
-          --client-version v1.36.5 \
-          --kubelogin-version v0.2.22 \
-          --install-location "$tools/kubectl" \
-          --kubelogin-install-location "$tools/kubelogin"
-        echo "##vso[task.prependpath]$tools"
-      displayName: Install kubectl and kubelogin
-    - task: AzureCLI@2
-      displayName: Authenticate, deploy candidate, and run live tests
-      inputs:
-        azureSubscription: K8s Provider GitHub PR Integration Test
-        visibleAzLogin: false
-        useGlobalConfig: false
-        scriptType: pscore
-        scriptLocation: inlineScript
-        workingDirectory: $(Build.SourcesDirectory)
-        inlineScript: |
-          # Stop on PowerShell errors, but let Invoke-Checked handle native-command
-          # exit codes explicitly so failures include the command and exit code.
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
+        image="$(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(Build.BuildId)"
+        az acr login --name $(ACR_NAME)
+        docker build --build-arg MODULE_VERSION=0.0.0-e2e --tag "$image" .
+        docker push "$image"
 
-          function Invoke-Checked {
-              param([string]$Command, [string[]]$Arguments)
-              & $Command @Arguments
-              if ($LASTEXITCODE -ne 0) {
-                  throw "$Command $($Arguments -join ' ') failed with exit code $LASTEXITCODE."
-              }
-          }
+        chart="$(Agent.TempDirectory)/chart"
+        bash scripts/helm.generate.sh "$image" "$chart"
+        helm upgrade --install $(RELEASE) "$chart"/kubernetes-provider-*.tgz \
+          --namespace $(RELEASE) --create-namespace --wait --timeout 5m
 
-          $context = "k8sprovider-integrationtest-aks"
-          $endpoint = "https://appconfig-k8sprovider-integrationtest.azconfig.io"
-          # Keep kubeconfig and Docker credentials separate from the agent's existing configuration.
-          $tempRoot = Join-Path $env:AGENT_TEMPDIRECTORY "acp-e2e-$([guid]::NewGuid().ToString('N'))"
-          New-Item -ItemType Directory -Path $tempRoot | Out-Null
-          $oldKubeconfig = $env:KUBECONFIG
-          $oldDockerConfig = $env:DOCKER_CONFIG
-          $env:KUBECONFIG = Join-Path $tempRoot "kubeconfig"
-          $env:DOCKER_CONFIG = Join-Path $tempRoot "docker"
-          New-Item -ItemType Directory -Path $env:DOCKER_CONFIG | Out-Null
-
-          try {
-              # Record the tested commit and the identity already signed in by AzureCLI@2.
-              Write-Host "Source revision: $(Build.SourceVersion)"
-              Invoke-Checked az @(
-                  "account", "show", "--query",
-                  "{subscription:id,tenant:tenantId,identity:user.name}", "--output", "json"
-              )
-              # Require the task-scoped Azure CLI session used by kubelogin and the Go test runner.
-              if ([string]::IsNullOrWhiteSpace($env:AZURE_CONFIG_DIR)) {
-                  throw "AzureCLI@2 did not provide an isolated Azure CLI configuration directory."
-              }
-
-              # Fetch non-admin connection settings into the temporary kubeconfig.
-              Invoke-Checked az @(
-                  "aks", "get-credentials", "--resource-group", "k8sprovider-integrationtest",
-                  "--name", $context, "--file", $env:KUBECONFIG, "--format", "exec"
-              )
-              # Authenticate Kubernetes requests through the service connection's Azure CLI login.
-              Invoke-Checked kubelogin @(
-                  "convert-kubeconfig", "--login", "azurecli",
-                  "--kubeconfig", $env:KUBECONFIG, "--azure-config-dir", $env:AZURE_CONFIG_DIR
-              )
-
-              # Wait for nodes to be ready before deploying the candidate.
-              Invoke-Checked kubectl @(
-                  "--context", $context, "--request-timeout=30s",
-                  "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=120s"
-              )
-              # Check cluster-scoped create permissions; this does not create resources or grant access.
-              foreach ($resource in @("customresourcedefinitions.apiextensions.k8s.io", "clusterroles.rbac.authorization.k8s.io", "namespaces")) {
-                  Invoke-Checked kubectl @(
-                      "--context", $context, "--request-timeout=30s",
-                      "auth", "can-i", "create", $resource, "--quiet"
-                  )
-              }
-              # Reuse the provider's preconfigured workload-identity service account without modifying it.
-              Invoke-Checked kubectl @(
-                  "--context", $context, "--request-timeout=30s",
-                  "get", "serviceaccount", "k8s-provider-sa", "--namespace", "e2e", "--output", "name"
-              )
-              # Check store connectivity and runner read access without writing data or logging values.
-              Invoke-Checked az @(
-                  "appconfig", "kv", "list", "--endpoint", $endpoint, "--auth-mode", "login",
-                  "--key=e2e/ado-preflight-$(Build.BuildId)/*", "--fields", "key", "--output", "json"
-              )
-
-              # Build, push, and deploy the candidate; run live assertions and clean up test-owned resources.
-              & ./scripts/test-e2e.ps1 `
-                  -KubeContext $context `
-                  -AppConfigEndpoint $endpoint `
-                  -AcrName "appconfige2etest" `
-                  -ImageRepository "kubernetes-provider-e2e" `
-                  -TestNamespace "e2e" `
-                  -ServiceAccount "k8s-provider-sa"
-          }
-          finally {
-              # Restore the agent environment and remove local credentials even if the workflow fails.
-              # Kubernetes and Azure test-data cleanup is handled by the test runner.
-              $env:KUBECONFIG = $oldKubeconfig
-              $env:DOCKER_CONFIG = $oldDockerConfig
-              Remove-Item -LiteralPath $tempRoot -Recurse -Force
-          }
-    - task: PublishTestResults@2
-      displayName: Publish live test results
-      condition: succeededOrFailed()
-      inputs:
-        testResultsFormat: JUnit
-        testResultsFiles: '**/junit.xml'
-        searchFolder: $(Build.SourcesDirectory)/artifacts/e2e
-        failTaskOnFailedTests: true
-        failTaskOnFailureToPublishResults: true
-        failTaskOnMissingResultsFile: true
-        testRunTitle: Kubernetes Provider live E2E
-    - task: PublishPipelineArtifact@1
-      displayName: Publish live test diagnostics
-      condition: always()
-      inputs:
-        targetPath: $(Build.SourcesDirectory)/artifacts/e2e
-        artifact: e2e
+        make test-e2e
+  - task: PublishTestResults@2
+    displayName: Publish live test results
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: artifacts/e2e/junit.xml
+      testRunTitle: Kubernetes Provider live E2E
+  - task: AzureCLI@2
+    displayName: Clean up
+    condition: always()
+    inputs:
+      azureSubscription: K8s Provider GitHub PR Integration Test
+      visibleAzLogin: false
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -uo pipefail
+        if [ "$(Agent.JobStatus)" != "Succeeded" ]; then
+          kubectl logs deployment/az-appconfig-k8s-provider --namespace $(RELEASE) --tail=300
+        fi
+        # The image does not exist if the build failed.
+        az acr repository delete --name $(ACR_NAME) --image $(IMAGE_NAME):$(Build.BuildId) --yes || true
+        helm uninstall $(RELEASE) --namespace $(RELEASE) --ignore-not-found --wait --timeout 5m

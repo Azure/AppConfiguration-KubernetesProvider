@@ -63,10 +63,11 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# Requires an existing deployed provider and the E2E_* variables documented in test/e2e/README.md.
+# Runs live tests against the current kubeconfig context, where the provider must already be deployed.
+# Requires E2E_APPCONFIG_ENDPOINT, E2E_NAMESPACE, E2E_SERVICE_ACCOUNT, and an Azure CLI login with access to the store.
 .PHONY: test-e2e
 test-e2e:
-	go test -tags=e2e ./test/e2e/ -count=1 -timeout=15m -v -ginkgo.v
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout=15m -v -ginkgo.v -ginkgo.junit-report=$(CURDIR)/artifacts/e2e/junit.xml
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

@@ -1,7 +1,14 @@
 # Live E2E tests: deploy the provider built from this commit to the shared test AKS cluster and run test/e2e.
-# Build and unit tests run in GitHub Actions (.github/workflows/ci.yaml), so this pipeline is run manually.
-trigger: none
-pr: none
+# Build and unit tests run in GitHub Actions (.github/workflows/ci.yaml), so this pipeline runs only when
+# changes are merged to a release branch, or manually.
+trigger:
+  branches:
+    include:
+    - release/*
+pr:
+  branches:
+    include:
+    - release/*
 
 pool:
   vmImage: ubuntu-24.04

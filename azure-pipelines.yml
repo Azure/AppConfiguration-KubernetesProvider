@@ -10,9 +10,6 @@ pr:
 pool:
   vmImage: ubuntu-24.04
 
-# Runs share one cluster; this serializes them when the service connection has an Exclusive Lock check.
-lockBehavior: sequential
-
 variables:
   ACR_NAME: appconfige2etest
   IMAGE_NAME: kubernetes-provider-e2e
@@ -52,6 +49,25 @@ jobs:
       echo "##vso[task.prependpath]$tools"
     displayName: Install kubectl and kubelogin
   - task: AzureCLI@2
+    displayName: Check that no provider is installed on the e2e cluster
+    inputs:
+      azureSubscription: K8s Provider GitHub PR Integration Test
+      visibleAzLogin: false
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        az aks get-credentials --resource-group k8sprovider-integrationtest \
+          --name k8sprovider-integrationtest-aks --format exec
+        kubelogin convert-kubeconfig --login azurecli
+
+        # Runs share one cluster, so fail instead of replacing a provider that another run is testing.
+        crd="$(kubectl get crd azureappconfigurationproviders.azconfig.io --ignore-not-found --output name)"
+        if [ -n "$crd" ]; then
+          echo "##vso[task.logissue type=error]The Kubernetes provider is already installed on the e2e cluster, so another e2e run is probably in progress. Re-run this pipeline after it finishes. If no run is in progress, a previous run was not cleaned up; remove it with: helm uninstall $(RELEASE) --namespace $(RELEASE)"
+          exit 1
+        fi
+  - task: AzureCLI@2
     displayName: Build, deploy, and run live tests
     inputs:
       azureSubscription: K8s Provider GitHub PR Integration Test
@@ -61,10 +77,6 @@ jobs:
       workingDirectory: $(Build.SourcesDirectory)
       inlineScript: |
         set -euo pipefail
-        az aks get-credentials --resource-group k8sprovider-integrationtest \
-          --name k8sprovider-integrationtest-aks --format exec
-        kubelogin convert-kubeconfig --login azurecli
-
         # Helm renders a numeric tag such as 194581403 as 1.94581403e+08, so keep the tag non-numeric.
         image="$(ACR_NAME).azurecr.io/$(IMAGE_NAME):e2e-$(Build.BuildId)"
         az acr login --name $(ACR_NAME)
@@ -73,7 +85,7 @@ jobs:
 
         chart="$(Agent.TempDirectory)/chart"
         bash scripts/helm.generate.sh "$image" "$chart"
-        helm upgrade --install $(RELEASE) "$chart"/kubernetes-provider-*.tgz \
+        helm install $(RELEASE) "$chart"/kubernetes-provider-*.tgz \
           --namespace $(RELEASE) --create-namespace --wait --timeout 5m
 
         make test-e2e
@@ -94,10 +106,17 @@ jobs:
       scriptLocation: inlineScript
       inlineScript: |
         set -uo pipefail
-        if [ "$(Agent.JobStatus)" != "Succeeded" ]; then
-          kubectl logs deployment/az-appconfig-k8s-provider --namespace $(RELEASE) --tail=300
+        image="$(IMAGE_NAME):e2e-$(Build.BuildId)"
+        # The image does not exist if the build failed or the cluster check failed.
+        if az acr repository show --name $(ACR_NAME) --image "$image" >/dev/null 2>&1; then
+          az acr repository delete --name $(ACR_NAME) --image "$image" --yes ||
+            echo "##vso[task.logissue type=warning]Could not delete image $image."
         fi
-        # Warn instead of failing, because the image does not exist if the build failed.
-        az acr repository delete --name $(ACR_NAME) --image $(IMAGE_NAME):e2e-$(Build.BuildId) --yes ||
-          echo "##vso[task.logissue type=warning]Could not delete image $(IMAGE_NAME):e2e-$(Build.BuildId)."
-        helm uninstall $(RELEASE) --namespace $(RELEASE) --ignore-not-found --wait --timeout 5m
+        # Remove the provider only if this run installed it; otherwise it belongs to another run.
+        deployed_tag="$(helm get values $(RELEASE) --namespace $(RELEASE) --all --output json 2>/dev/null | jq -r .image.tag)"
+        if [ "$deployed_tag" = "e2e-$(Build.BuildId)" ]; then
+          if [ "$(Agent.JobStatus)" != "Succeeded" ]; then
+            kubectl logs deployment/az-appconfig-k8s-provider --namespace $(RELEASE) --tail=300
+          fi
+          helm uninstall $(RELEASE) --namespace $(RELEASE) --wait --timeout 5m
+        fi

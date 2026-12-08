@@ -160,15 +160,6 @@ func (f *fixture) logDiagnostics(ctx context.Context) {
 	} else {
 		fmt.Fprintf(GinkgoWriter, "Provider %s status: %+v\n", f.name, provider.Status)
 	}
-	events := &corev1.EventList{}
-	if err := kubeClient.List(ctx, events, client.InNamespace(config.namespace),
-		client.MatchingFields{"involvedObject.name": f.name}); err != nil {
-		fmt.Fprintf(GinkgoWriter, "Cannot read fixture events: %v\n", err)
-	} else {
-		for _, event := range events.Items {
-			fmt.Fprintf(GinkgoWriter, "Event %s: %s\n", event.Reason, event.Message)
-		}
-	}
 }
 
 // cleanup deletes the provider, whose ConfigMap is then garbage collected, and the fixture's settings.

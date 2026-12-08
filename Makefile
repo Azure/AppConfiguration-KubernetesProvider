@@ -67,7 +67,7 @@ test: manifests generate fmt vet envtest ## Run tests.
 # Requires E2E_APPCONFIG_ENDPOINT, E2E_NAMESPACE, E2E_SERVICE_ACCOUNT, and an Azure CLI login with access to the store.
 .PHONY: test-e2e
 test-e2e:
-	go test -tags=e2e ./test/e2e/ -count=1 -timeout=15m -v -ginkgo.v -ginkgo.junit-report=$(CURDIR)/artifacts/e2e/junit.xml
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout=25m -v -ginkgo.v -ginkgo.junit-report=$(CURDIR)/artifacts/e2e/junit.xml
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

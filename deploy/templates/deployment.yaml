@@ -59,9 +59,7 @@ spec:
       containers:
       - args:
         - --leader-elect
-        {{- if .Values.logVerbosity }}
-        - -v={{ .Values.logVerbosity }}
-        {{- end }}
+        - {{ printf "-v=%v" .Values.logVerbosity | quote }}
         command:
         - /manager
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"

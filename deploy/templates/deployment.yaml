@@ -60,7 +60,7 @@ spec:
       - args:
         - --leader-elect
         {{- if .Values.logVerbosity }}
-        - -v={{ .Values.logVerbosity }}
+        - {{ printf "-v=%v" .Values.logVerbosity | quote }}
         {{- end }}
         command:
         - /manager

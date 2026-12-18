@@ -398,11 +398,6 @@ func (reconciler *AzureAppConfigurationProviderReconciler) createOrUpdateConfigM
 			Namespace: provider.Namespace,
 		},
 	}
-	// Important: set the ownership of configMap
-	if err := controllerutil.SetControllerReference(provider, configMapObj, reconciler.Scheme); err != nil {
-		reconciler.logAndSetFailStatus(provider, err)
-		return reconcile.Result{Requeue: true, RequeueAfter: RequeueReconcileAfter}, err
-	}
 
 	annotations := make(map[string]string)
 	maps.Copy(annotations, provider.Annotations)
@@ -411,6 +406,15 @@ func (reconciler *AzureAppConfigurationProviderReconciler) createOrUpdateConfigM
 		klog.V(3).Info("No configMap settings are fetched from Azure AppConfiguration")
 	}
 	operationResult, err := ctrl.CreateOrUpdate(ctx, reconciler.Client, configMapObj, func() error {
+		if configMapObj.ResourceVersion != "" {
+			if err := verifyExistingTargetObject(configMapObj, configMapObj.Name, provider); err != nil {
+				return err
+			}
+		}
+		// Important: set the ownership of configMap after the check above
+		if err := controllerutil.SetControllerReference(provider, configMapObj, reconciler.Scheme); err != nil {
+			return err
+		}
 		configMapObj.Data = settings.ConfigMapSettings
 		configMapObj.Labels = provider.Labels
 		configMapObj.Annotations = annotations
@@ -453,16 +457,19 @@ func (reconciler *AzureAppConfigurationProviderReconciler) createOrUpdateSecrets
 			Type: secret.Type,
 		}
 
-		// Important: set the ownership of secret
-		if err := controllerutil.SetControllerReference(provider, secretObj, reconciler.Scheme); err != nil {
-			reconciler.logAndSetFailStatus(provider, err)
-			return reconcile.Result{Requeue: true, RequeueAfter: RequeueReconcileAfter}, err
-		}
-
 		annotations := make(map[string]string)
 		maps.Copy(annotations, provider.Annotations)
 		annotations[LastReconcileTimeAnnotation] = metav1.Now().UTC().String()
 		operationResult, err := ctrl.CreateOrUpdate(ctx, reconciler.Client, secretObj, func() error {
+			if secretObj.ResourceVersion != "" {
+				if err := verifyExistingTargetObject(secretObj, secretName, provider); err != nil {
+					return err
+				}
+			}
+			// Important: set the ownership of secret after the check above
+			if err := controllerutil.SetControllerReference(provider, secretObj, reconciler.Scheme); err != nil {
+				return err
+			}
 			secretObj.Data = secret.Data
 			secretObj.Labels = provider.Labels
 			secretObj.Annotations = annotations
